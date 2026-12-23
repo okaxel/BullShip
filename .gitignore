@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# This project
+model_cache/
+data/bofh/*
+!data/bofh/bofh.txt

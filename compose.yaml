@@ -1,0 +1,12 @@
+services:
+  bullship:
+    build: .
+    container_name: bullship-app
+    ports:
+      - "8000:8000"
+    volumes: # Persist vector store and model cache on host
+      - ./model_cache:/model_cache
+      - ./data/bofh:/data/bofh
+    env_file:
+      - .env
+    restart: unless-stopped
