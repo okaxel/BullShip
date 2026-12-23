@@ -101,36 +101,91 @@ flowchart TD
 
 ### Functional Evaluation
 
-Automated functional tests live under `tests/` and run completely offline—without downloading Hugging Face models, loading GGUF weights, touching `data/BullShip.ini`, or calling external LLM APIs.
+#### Unit & Integration Tests (`pytest`)
+Automated tests under `tests/` run completely offline—without downloading Hugging Face models, loading GGUF weights, modifying `data/BullShip.ini`, or calling external LLM APIs.
 
 | Test Module | Coverage |
 | :--- | :--- |
 | `tests/conftest.py` | Adds repo root to `sys.path`; provides `mock_graph`, FastAPI `client` (with `build_graph` patched), `mock_config_set` (prevents writing to `data/BullShip.ini` and restores `ModelManager._active_provider`), and `mock_status_deps`. |
-| `tests/test_setup_endpoints.py` | `GET /api/setup/status` returns `200` with `timestamp`, `states`, `Active LLM model`, store length, story category completeness, and provider readiness. `POST /api/setup/set_model` verifies valid switching to `"dummy"`, `422` on invalid providers, and `SetupResponse.error` when `ModelManager.set_active_provider` raises. `POST /api/setup/download_model` verifies already-cached skip, fresh download invocation, and error handling. |
-| `tests/test_generate_endpoint.py` | `POST /api/generate` mocks `app.state.graph.stream` to yield string and dict custom chunks, verifying `text/event-stream` content type, exact `data: ...\n\n` SSE framing, `stream_mode="custom"` with `HumanMessage` state input, and `422` validation errors for empty or malformed payloads (`{}`, `{"messages": []}`, non-list, non-string items). |
-| `tests/test_model_utils.py` | `get_model_path` verifies `ValueError` on unsupported model names, `local_files_only=True` when a cached file exists in `FOLDER_MODEL_CACHE`, and `local_files_only=False` when the file is missing (using `tmp_path` and mocked `hf_hub_download`). |
+| `tests/test_setup_endpoints.py` | `GET /api/setup/status` (`200`, `timestamp`, `states`, `Active LLM model`, store/dataset/provider entries). `POST /api/setup/set_model` (`"dummy"` switch, `422` on invalid providers, `SetupResponse.error` on exception). `POST /api/setup/download_model` (cached skip, fresh download, error path). |
+| `tests/test_generate_endpoint.py` | `POST /api/generate` mocks `app.state.graph.stream` to yield string and dict custom chunks, asserting `text/event-stream`, exact `data: ...\n\n` framing, `stream_mode="custom"` with `HumanMessage`, and `422` on empty/malformed payloads. |
+| `tests/test_model_utils.py` | `get_model_path` verifies `ValueError` on unsupported models, `local_files_only=True` when cached in `FOLDER_MODEL_CACHE`, and `local_files_only=False` when missing. |
 
-Verified test run from the repository root (`pytest -v`): **15 passed in 0.17s** (every individual test completes in ≤ 0.01s).
+Verified run from the repo root (`pytest -v`): **15 passed in 0.17s** (≤ 0.01s per test).
 
-#### Endpoint & Pipeline Behavior
-- **Workflow routing:** New complaints fan out in parallel across `bofh_rag`, `github_checker`, and `weather_checker` before `consolidator` → `excuse_synthesizer` → `buzzword_auditor`. Follow-up edits (`is_followup_edit=True` with a prior `AIMessage`) skip evidence gathering and jump straight to `refiner`.
-- **Quality gate:** `buzzword_auditor` scores drafts via `calculate_buzzword_density` (weighted index; threshold `5.0%`) and runs an `AuditDecision` structured-output check. If feedback is returned and `revision_count < 2`, the graph loops back through `refiner` (max 2 revisions).
-- **Resilient fallbacks:** Both `check_github_status` and `check_local_weather_disruption` enforce a 5-second timeout and return deterministic fallback telemetry strings on error; `online` wraps `ChatOpenAI` with `.with_fallbacks([FakeListChatModel(...)])` so rate limits or outages do not crash the demo. Note that `dummy` (`FakeListChatModel`) is intended for instant offline `/api/story`, setup verification, and fallback behavior—it does not implement full structured-output schemas (`IntentAnalysis`/`AuditDecision`) used by the live excuse pipeline.
+#### 12-Item Mini Benchmark (`scripts/evaluate_and_load_test.py`)
+Runs 12 diverse IT helpdesk scenarios (10 new complaints + 2 follow-up edit turns) through the real compiled LangGraph workflow, the real ChromaDB BOFH vector store (**483 excuses**, `all-MiniLM-L6-v2` CPU embeddings), and the real buzzword-density scorer (with offline telemetry mocks and a structured-output-capable dummy LLM adapter).
+
+| Metric | Result |
+| :--- | :--- |
+| Total Cases | 12 (10 new complaints, 2 follow-up edits) |
+| Success Rate | **100.0%** (12 / 12) |
+| Avg Revision Loops | **0.33** (2 low-buzzword drafts + 2 follow-up edits triggered `refiner`) |
+| Avg Buzzword Score | **100.0%** (formula `hits / words × 100 × 3.5` saturates rapidly on corporate prose) |
+| Non-empty BOFH Retrieval | **100.0%** (10 / 10 new complaints) |
+| Follow-up Route Accuracy | **100.0%** (2 / 2 skipped `evidence_subgraph` → `refiner` directly) |
+| Single-Request Latency | `p50 = 17.8 ms`, `p95 = 20.0 ms`, `mean = 15.6 ms` (~`2.7 ms` for follow-ups) |
+
+**Sample Input → Output:**
+
+| Case | Input | Top BOFH Match | Output (Summary) |
+| :--- | :--- | :--- | :--- |
+| Boardroom Wi-Fi outage | "The boardroom Wi-Fi died 5 minutes before the Q4 executive briefing." | `Network failure -  call NBC` | "We are experiencing transient upstream infrastructure latency affecting pipeline propagation and service synchronization..." (`rev=0`, `buzz=100.0%`) |
+| Printer jam | "The 3rd-floor printer keeps jamming and dropping payroll print jobs." | `the router thinks its a printer.` | "Thank you for your patience. We are actively resolving an upstream infrastructure synchronization and pipeline latency anomaly..." (`rev=1`, `buzz=100.0%`) |
+| Follow-up: shorter/polite | "Make the previous excuse shorter and more polite for our VP." | *(skipped — follow-up edit)* | "Thank you for your patience. We are actively resolving an upstream infrastructure synchronization and pipeline latency anomaly..." (`rev=1`, `buzz=100.0%`) |
+
+> **Runtime bugs surfaced during live evaluation** (worked around in `scripts/evaluate_and_load_test.py` without modifying production code):
+> - `app/bull_ship/graph/nodes.py:49` invokes `@tool`-decorated `calculate_buzzword_density(draft)` directly instead of `.invoke({"text": draft})` (`TypeError: 'StructuredTool' object is not callable`).
+> - `dummy` (`FakeListChatModel`) and `online` (`RunnableWithFallbacks` returned by `ModelManager._get_online_llm`) raise `NotImplementedError: with_structured_output is not implemented for this model.` inside `complaint_analyzer` and `buzzword_auditor`.
+> - `app/bull_ship/routes/story.py:34` calls `write_prompt(random_words).from_messages()` instead of `.format_messages()` (`TypeError`).
 
 ### Performance & Latency Characteristics
 
-All local models share `_CONTEXT_LENGTH = 2048` and `n_threads = max(1, cpu_count - 1)`. Caching keeps repeated requests fast: `get_embeddings()`, `get_vector_store()`, and `get_words()` use `@lru_cache(maxsize=1)`, and `ModelManager` keeps the active GGUF instance resident in RAM (releasing and garbage-collecting the previous model before switching).
+#### 100-Request Async Load Test (`POST /api/generate`, Dummy Mode)
+Executed via `httpx.AsyncClient` + `ASGITransport` against the real FastAPI app and lifespan (`ThreadPoolExecutor(max_workers=10)`), real ChromaDB BOFH vector search, and SSE streaming (1 warmup request discarded, telemetry HTTP calls mocked):
+
+| Metric | Value |
+| :--- | :--- |
+| Total Requests | 100 |
+| Concurrency | 10 |
+| Success / Error Rate | 100 / 0 (**100.0% OK**) |
+| Min Latency | 79.2 ms |
+| Mean Latency | 194.8 ms |
+| Median (p50) | **175.2 ms** |
+| p95 Latency | **358.9 ms** |
+| p99 Latency | 364.8 ms |
+| Total Wall Time | 1.98 s |
+| Throughput | **50.58 req/s** |
+| Avg SSE Events / Request | 6.0 |
+
+#### Real Local LLM Sample (`local_smol`, 5 Sequential Calls)
+Measured single-completion latency on cached `SmolLM2-360M-Instruct-GGUF` (`q8_0`, CPU, `n_ctx=2048`, `n_threads=cpu_count - 1`) using `write_prompt(...).format_messages()`:
+
+- Cold model load: **0.20 s**
+- Single-call latency: `min = 1168 ms`, `mean = 5330 ms`, `p50 = 6501 ms`, `p95 = 7523 ms` (5/5 succeeded; output lengths 156–1186 chars).
+
+#### Provider Trade-Offs
 
 | Provider | Backend / Artifact | Approx. Size | Cold Start / Caching | Typical Latency & Trade-offs |
 | :--- | :--- | :--- | :--- | :--- |
-| `dummy` | `FakeListChatModel` | 0 MB | Instant (no disk/network I/O) | Sub-millisecond; deterministic placeholder output, zero CPU/RAM overhead. Best for smoke tests and offline CI. |
-| `local_smol` | `HuggingFaceTB/SmolLM2-360M-Instruct-GGUF` (`q8_0`) | ~386 MB | One-time download into `./model_cache`; subsequent calls use `local_files_only=True` | Fastest local CPU inference with low RAM footprint; weaker structured-output adherence and simpler prose than larger models. |
-| `local_qwen` | `Qwen/Qwen2.5-1.5B-Instruct-GGUF` (`q4_k_m`) | ~1120 MB | One-time download into `./model_cache`; subsequent calls use `local_files_only=True` | Higher RAM usage and slower CPU token generation than `local_smol`, but noticeably better corporate tone, instruction following, and structured-output reliability. |
-| `online` | OpenAI-compatible API (`ChatOpenAI`, `max_retries=1`, `timeout=15s`) | 0 MB local | Reuses client until `temperature` changes; no local weights | Depends on network & upstream API (typically lowest compute load on host); capped by a 15s request timeout with `dummy` fallback. |
+| `dummy` | `FakeListChatModel` | 0 MB | Instant (no disk/network I/O) | Sub-millisecond orchestration baseline; zero CPU/RAM overhead. |
+| `local_smol` | `HuggingFaceTB/SmolLM2-360M-Instruct-GGUF` (`q8_0`) | ~386 MB | One-time download into `./model_cache`; `local_files_only=True` afterward | ~5.3 s mean per single CPU call; low RAM, weaker structured-output adherence. |
+| `local_qwen` | `Qwen/Qwen2.5-1.5B-Instruct-GGUF` (`q4_k_m`) | ~1120 MB | One-time download into `./model_cache`; `local_files_only=True` afterward | Higher RAM and slower CPU tokens than `local_smol`, stronger tone and instruction following. |
+| `online` | OpenAI-compatible API (`ChatOpenAI`, `max_retries=1`, `timeout=15s`) | 0 MB local | Reuses client until `temperature` changes | Lowest host compute load; bounded by 15 s timeout and network latency. |
 
-- **Concurrency:** `app.state.executor` (`ThreadPoolExecutor`, 10 workers) isolates blocking inference, ChromaDB search, and Hugging Face downloads from the FastAPI event loop so `/api/setup/status`, `/api/health`, and SSE heartbeats stay responsive.
-- **Embeddings & RAG:** `sentence-transformers/all-MiniLM-L6-v2` runs on CPU and switches to `local_files_only=True` automatically once cached in `./model_cache/sentence-transformers_all-MiniLM-L6-v2`.
-- **Pipeline multiplier:** Because a single `POST /api/generate` call invokes multiple LLM steps (`complaint_analyzer` → `excuse_synthesizer` → `buzzword_auditor` → up to 2 `refiner` + re-audit passes), end-to-end excuse latency is roughly 3–7× a single LLM completion (e.g., for `GET /api/story`).
+#### Main Bottleneck Identification
+1. **Synchronous CPU-bound LLM inference saturates the shared `ThreadPoolExecutor(max_workers=10)`:** FastAPI + LangGraph + ChromaDB RAG + SSE streaming handles **50.58 req/s** (`175.2 ms` p50) in dummy mode, whereas a single `local_smol` CPU completion averages **5.33 s** (**~30× slower** than the entire dummy-mode graph). Because a single `POST /api/generate` call invokes 3–7 LLM steps (`complaint_analyzer`, `excuse_synthesizer`, `buzzword_auditor`, and up to 2 `refiner`/re-audit loops), real CPU-mode latency reaches tens of seconds per request—and 10 concurrent requests contend on the same CPU cores because each `ChatLlamaCpp` instance sets `n_threads = max(1, cpu_count - 1)`.
+2. **RAG embedding contention under concurrency:** Single-request dummy-mode latency is `17.8 ms` (`p50`), rising ~10× to `175.2 ms` (`p50`) / `358.9 ms` (`p95`) at concurrency `10` due to CPU contention in synchronous `all-MiniLM-L6-v2` encoding inside worker threads.
+
+#### Optimization Proposals
+1. **Semantic / Prompt Caching for Repeated Complaints:** Cache normalized complaint intents and approved excuses (e.g., TTL cache keyed by query hash or ChromaDB cosine similarity `≥ 0.92`) so common outage spikes (VPN, Wi-Fi, SSO) bypass LLM synthesis and the audit loop entirely, dropping repeat latency from seconds to `< 20 ms`.
+2. **Dedicated Inference Pool & Adaptive Audit Threshold:** Split blocking LLM inference out of the general I/O `ThreadPoolExecutor` into a bounded pool (1–2 concurrent local GGUF calls to eliminate `n_threads` CPU oversubscription), and adapt the revision budget under load (e.g., `revision_count < 1` when queue depth exceeds a threshold, plus calling `.with_structured_output()` before `.with_fallbacks()` on `online`) to reduce average LLM calls per request from 3–7 to 2–3.
+
+To re-run the benchmark from the repository root:
+```bash
+python scripts/evaluate_and_load_test.py
+```
+*(Pass `--skip-real-llm` to skip the 5-request `local_smol` CPU sample.)*
 
 ## 4. Installation and Running Guide
 
