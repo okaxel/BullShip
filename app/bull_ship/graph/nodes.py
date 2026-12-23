@@ -57,12 +57,14 @@ def buzzword_auditor(state: BullShipState) -> dict:
     ]
     decision = auditor_llm.invoke(prompt)
     feedback = decision.feedback
+    buzzword_round_count = state.get("buzzword_round_count", 0)
     if score < 5.0:
         feedback += f" (Current buzzword density is only {score}%. Inject terms like asynchronous, upstream, latency, or pipeline.)"
     writer({'step' : 'Buzzword audit', 'message' : f'Buzzword audit finished with a score {score:.2f}.'})
     return {
         "buzzword_score": score,
-        "audit_feedback": "" if (decision.passed and score >= 5.0) else feedback
+        "audit_feedback": "" if (decision.passed and score >= 5.0 or buzzword_round_count > 0) else feedback,
+        "buzzword_round_count": buzzword_round_count + 1
     }
 
 
@@ -250,7 +252,7 @@ def route_after_audit(state: BullShipState) -> Literal["refiner", "finalize"]:
         Literal["refiner", "finalize"]: The next node to execute.
     """
 
-    if state["audit_feedback"] and state["revision_count"] < 2:
+    if state["audit_feedback"] != "" and state["revision_count"] < 2:
         return "refiner"
     return "finalize"
 

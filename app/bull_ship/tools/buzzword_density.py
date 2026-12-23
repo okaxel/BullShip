@@ -1,7 +1,3 @@
-from langchain_core.tools import tool
-
-
-@tool
 def calculate_buzzword_density(text: str) -> float:
     """Calculates the buzzword density of a given text. The density is defined
     as the percentage of words in the text that are considered buzzwords,

@@ -34,7 +34,7 @@ async def generate_story(request: Request,
     """
 
     random_words = select_random_words()
-    prompt = write_prompt(random_words).from_messages()
+    prompt = write_prompt(random_words).format_messages()
     loop = get_running_loop()
     response = await loop.run_in_executor(request.app.state.executor,
                                           llm.invoke, prompt)

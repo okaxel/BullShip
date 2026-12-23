@@ -35,5 +35,6 @@ class BullShipState(TypedDict):
     # Generation & quality loop
     draft_excuse: str
     buzzword_score: float
+    buzzword_round_count: int
     audit_feedback: str
     revision_count: int
